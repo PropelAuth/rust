@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 
 use crate::models::AuthTokenVerificationMetadata;
@@ -141,9 +142,27 @@ impl TokenService<'_> {
         validation.set_required_spec_claims(&["iss", "exp"]);
 
         let decoded_user =
-            decode::<DecodedUserFromToken>(&bearer_token, &decoding_key, &validation)
-                .map(|jwt| jwt.claims)
-                .map_err(|_| DetailedAuthError::CannotVerifyToken);
+            match decode::<DecodedUserFromToken>(&bearer_token, &decoding_key, &validation) {
+                Err(err) if matches!(err.kind(), ErrorKind::InvalidSignature) => {
+                    // During a key rotation, the token may have been signed with the other key.
+                    let Some(fallback_public_key_pem) =
+                        &self.token_verification_metadata.fallback_public_key_pem
+                    else {
+                        return Err(DetailedAuthError::CannotVerifyToken);
+                    };
+                    let fallback_decoding_key =
+                        DecodingKey::from_rsa_pem(fallback_public_key_pem.as_bytes())
+                            .map_err(|_| DetailedAuthError::InvalidPublicKey)?;
+                    decode::<DecodedUserFromToken>(
+                        &bearer_token,
+                        &fallback_decoding_key,
+                        &validation,
+                    )
+                }
+                result => result,
+            }
+            .map(|jwt| jwt.claims)
+            .map_err(|_| DetailedAuthError::CannotVerifyToken);
 
         decoded_user.map(|decoded_user| decoded_user.into())
     }
@@ -542,6 +561,281 @@ mod tests {
         );
     }
 
+    #[test]
+    fn fallback_key_is_used_when_primary_signature_is_invalid() {
+        let expected_user = User {
+            user_id: "bf7b3bc0-739d-45a2-ba60-60655249a5b0".to_string(),
+            ..Default::default()
+        };
+        let (jwt, signing_metadata) =
+            get_jwt_and_token_verification_metadata(expected_user.clone(), 24);
+        let (other_jwt, other_metadata) =
+            get_jwt_and_token_verification_metadata(expected_user.clone(), 24);
+        let (unrelated_jwt, _) = get_jwt_and_token_verification_metadata(expected_user.clone(), 24);
+
+        // Primary is a different key, fallback is the one that signed the token
+        let metadata = other_metadata
+            .clone()
+            .with_fallback(signing_metadata.public_key_pem.clone());
+        let token_service = get_token_service(&metadata);
+
+        let user = token_service
+            .validate_authorization_header(&format!("Bearer {}", jwt))
+            .unwrap();
+        assert_eq!(user.user_id, expected_user.user_id);
+
+        // Tokens signed by the primary still work
+        let user = token_service
+            .validate_authorization_header(&format!("Bearer {}", other_jwt))
+            .unwrap();
+        assert_eq!(user.user_id, expected_user.user_id);
+
+        // Tokens signed by neither key are rejected
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", unrelated_jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+
+        // Without a fallback, the token signed by the other key is rejected
+        let token_service = get_token_service(&other_metadata);
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_key_still_rejects_expired_tokens() {
+        let (jwt, signing_metadata) =
+            get_jwt_and_token_verification_metadata(User::default(), -24);
+        let (_, other_metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = other_metadata.with_fallback(signing_metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+    }
+
+    #[test]
+    fn invalid_fallback_key_does_not_affect_tokens_signed_by_primary() {
+        let (jwt, metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let (other_jwt, _) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = metadata.with_fallback("not a pem".to_string());
+        let token_service = get_token_service(&metadata);
+
+        assert!(token_service
+            .validate_authorization_header(&format!("Bearer {}", jwt))
+            .is_ok());
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", other_jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::InvalidPublicKey
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_key_set_still_rejects_expired_token_signed_by_primary() {
+        let (jwt, metadata) = get_jwt_and_token_verification_metadata(User::default(), -24);
+        let (_, fallback_metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = metadata.with_fallback(fallback_metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_key_set_still_rejects_invalid_issuer() {
+        let (primary_jwt, fallback_jwt, metadata) = get_jwts_and_metadata_with_fallback();
+        let mut token_service = get_token_service(&metadata);
+        token_service.issuer = "overridden";
+
+        for jwt in [primary_jwt, fallback_jwt] {
+            assert_eq!(
+                token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+                Err(UnauthorizedError::Unauthorized(
+                    DetailedAuthError::CannotVerifyToken
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_key_set_still_rejects_invalid_headers() {
+        let (primary_jwt, fallback_jwt, metadata) = get_jwts_and_metadata_with_fallback();
+        let token_service = get_token_service(&metadata);
+
+        assert_eq!(
+            token_service.validate_authorization_header("Bearer fake"),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+        assert_eq!(
+            token_service.validate_authorization_header(""),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::IncorrectlyFormattedHeader
+            ))
+        );
+        for jwt in [primary_jwt, fallback_jwt] {
+            assert_eq!(
+                token_service.validate_authorization_header(&jwt),
+                Err(UnauthorizedError::Unauthorized(
+                    DetailedAuthError::IncorrectlyFormattedHeader
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_key_set_still_rejects_tampered_tokens() {
+        // The users differ so that the two tokens have different payloads
+        let primary_user = User {
+            user_id: "bf7b3bc0-739d-45a2-ba60-60655249a5b0".to_string(),
+            ..Default::default()
+        };
+        let fallback_user = User {
+            user_id: "1d1f0a3e-4a3c-4c3b-9d1e-0f6f1f0e2a11".to_string(),
+            ..Default::default()
+        };
+        let (primary_jwt, primary_metadata) =
+            get_jwt_and_token_verification_metadata(primary_user, 24);
+        let (fallback_jwt, fallback_metadata) =
+            get_jwt_and_token_verification_metadata(fallback_user, 24);
+        let metadata = primary_metadata.with_fallback(fallback_metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+
+        // Payload from one token with the signature of the other
+        let primary_parts: Vec<&str> = primary_jwt.split('.').collect();
+        let fallback_parts: Vec<&str> = fallback_jwt.split('.').collect();
+        let tampered_jwts = [
+            format!(
+                "{}.{}.{}",
+                primary_parts[0], primary_parts[1], fallback_parts[2]
+            ),
+            format!(
+                "{}.{}.{}",
+                fallback_parts[0], fallback_parts[1], primary_parts[2]
+            ),
+        ];
+
+        for jwt in tampered_jwts {
+            assert_eq!(
+                token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+                Err(UnauthorizedError::Unauthorized(
+                    DetailedAuthError::CannotVerifyToken
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_primary_key_is_reported_even_with_valid_fallback() {
+        let (jwt, signing_metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = AuthTokenVerificationMetadata::new("not a pem".to_string())
+            .with_fallback(signing_metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::InvalidPublicKey
+            ))
+        );
+    }
+
+    #[test]
+    fn fallback_key_matching_primary_behaves_like_no_fallback() {
+        let (jwt, metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let (other_jwt, _) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = metadata.clone().with_fallback(metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+
+        assert!(token_service
+            .validate_authorization_header(&format!("Bearer {}", jwt))
+            .is_ok());
+        assert_eq!(
+            token_service.validate_authorization_header(&format!("Bearer {}", other_jwt)),
+            Err(UnauthorizedError::Unauthorized(
+                DetailedAuthError::CannotVerifyToken
+            ))
+        );
+    }
+
+    #[test]
+    fn org_validation_works_for_tokens_verified_by_fallback_key() {
+        let expected_user = User {
+            user_id: "bf7b3bc0-739d-45a2-ba60-60655249a5b0".to_string(),
+            org_id_to_org_member_info: get_org_id_to_org_member_info(),
+            ..Default::default()
+        };
+        let org_id = expected_user
+            .org_id_to_org_member_info
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let (jwt, signing_metadata) =
+            get_jwt_and_token_verification_metadata(expected_user.clone(), 24);
+        let (_, other_metadata) = get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = other_metadata.with_fallback(signing_metadata.public_key_pem);
+        let token_service = get_token_service(&metadata);
+        let auth_header = format!("Bearer {}", jwt);
+
+        let user_and_org = token_service
+            .validate_authorization_header_and_check_org_access(
+                &auth_header,
+                OrgId(&org_id),
+                UserRequirementsInOrg::None,
+            )
+            .unwrap();
+        assert_eq!(user_and_org.user.user_id, expected_user.user_id);
+        assert_eq!(user_and_org.org_member_info.org_id, org_id);
+
+        assert_eq!(
+            token_service.validate_authorization_header_and_check_org_access(
+                &auth_header,
+                OrgId("not-a-real-org-id"),
+                UserRequirementsInOrg::None,
+            ),
+            Err(UnauthorizedOrForbiddenError::Forbidden(
+                DetailedForbiddenError::UserIsNotInOrg
+            ))
+        );
+    }
+
+    #[test]
+    fn fetched_metadata_without_fallback_deserializes_to_none() {
+        let metadata: AuthTokenVerificationMetadata =
+            serde_json::from_str(r#"{"public_key_pem": "some pem"}"#).unwrap();
+        assert_eq!(metadata.public_key_pem, "some pem");
+        assert_eq!(metadata.fallback_public_key_pem, None);
+    }
+
+    /// Returns a token signed by the primary key, a token signed by the fallback key,
+    /// and metadata containing both keys.
+    fn get_jwts_and_metadata_with_fallback() -> (String, String, AuthTokenVerificationMetadata) {
+        let (primary_jwt, primary_metadata) =
+            get_jwt_and_token_verification_metadata(User::default(), 24);
+        let (fallback_jwt, fallback_metadata) =
+            get_jwt_and_token_verification_metadata(User::default(), 24);
+        let metadata = primary_metadata.with_fallback(fallback_metadata.public_key_pem);
+        (primary_jwt, fallback_jwt, metadata)
+    }
+
     fn get_expected_org_response(
         expected_user: &User,
         org_id: &'static str,
@@ -580,7 +874,7 @@ mod tests {
 
         let jwt = encode(&header, &claims, &encoding_key).unwrap();
 
-        (jwt, AuthTokenVerificationMetadata { public_key_pem })
+        (jwt, AuthTokenVerificationMetadata::new(public_key_pem))
     }
 
     fn get_token_service(
