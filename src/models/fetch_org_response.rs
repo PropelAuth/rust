@@ -47,7 +47,9 @@ pub struct FetchOrgResponse {
     pub domain_restrict: bool,
     pub password_rotation_enabled: bool,
     pub password_rotation_history_size: i32,
-    pub password_rotation_period: i32
+    pub password_rotation_period: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_2fa_by: Option<i64>,
 }
 
 impl FetchOrgResponse {
@@ -83,6 +85,7 @@ impl FetchOrgResponse {
             password_rotation_enabled,
             password_rotation_history_size,
             password_rotation_period,
+            require_2fa_by: None,
         }
     }
 }
@@ -102,6 +105,8 @@ pub struct FetchOrgBasicResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_org_id: Option<String>,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_2fa_by: Option<i64>,
 }
 
 impl crate::models::FetchOrgBasicResponse {
@@ -110,7 +115,7 @@ impl crate::models::FetchOrgBasicResponse {
         name: String,
         metadata: OrgMetadata,
         is_saml_configured: bool,
-        created_at: i64
+        created_at: i64,
     ) -> crate::models::FetchOrgBasicResponse {
         crate::models::FetchOrgBasicResponse {
             org_id,
@@ -120,7 +125,8 @@ impl crate::models::FetchOrgBasicResponse {
             max_users: None,
             custom_role_mapping_name: None,
             legacy_org_id: None,
-            created_at
+            created_at,
+            require_2fa_by: None,
         }
     }
 }
