@@ -95,21 +95,23 @@ impl Into<LoginMethod> for LoginMethodForAccessToken {
         match self.login_method.as_str() {
             "password" => LoginMethod::Password,
             "magic_link" => LoginMethod::MagicLink,
-            "social_sso" => LoginMethod::SocialSso(
-                self.provider
-                    .expect("provider is required for social_sso login method")
-                    .parse::<SocialLoginType>()
-                    .expect("invalid social login type for social_sso login method"),
-            ),
+            // Unrecognized or missing provider details must not reject a valid token
+            "social_sso" => match self
+                .provider
+                .and_then(|p| p.parse::<SocialLoginType>().ok())
+            {
+                Some(provider) => LoginMethod::SocialSso(provider),
+                None => LoginMethod::Unknown,
+            },
             "email_confirmation_link" => LoginMethod::EmailConfirmationLink,
-            "saml_sso" => LoginMethod::SamlSso(
+            "saml_sso" => match (
                 self.provider
-                    .expect("provider is required for saml_sso login method")
-                    .parse::<IdentityProvider>()
-                    .expect("invalid identity provider for saml_sso login method"),
-                self.org_id
-                    .expect("org_id is required for saml_sso login method"),
-            ),
+                    .and_then(|p| p.parse::<IdentityProvider>().ok()),
+                self.org_id,
+            ) {
+                (Some(provider), Some(org_id)) => LoginMethod::SamlSso(provider, org_id),
+                _ => LoginMethod::Unknown,
+            },
             "impersonation" => LoginMethod::Impersonation,
             "generated_from_backend_api" => LoginMethod::TokenGeneratedFromBackendApi,
             _ => LoginMethod::Unknown,

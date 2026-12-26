@@ -184,7 +184,8 @@ mod tests {
     use crate::propelauth::options::UserRequirementsInOrg;
     use crate::propelauth::token::TokenService;
     use crate::propelauth::token_models::{
-        LoginMethod, OrgMemberInfo, OrgRoleStructure, User, UserAndOrgMemberInfo,
+        IdentityProvider, LoginMethod, OrgMemberInfo, OrgRoleStructure, SocialLoginType, User,
+        UserAndOrgMemberInfo,
     };
 
     const ISSUER: &'static str = "https://testissuer.propelauthtest.com";
@@ -823,6 +824,124 @@ mod tests {
             serde_json::from_str(r#"{"public_key_pem": "some pem"}"#).unwrap();
         assert_eq!(metadata.public_key_pem, "some pem");
         assert_eq!(metadata.fallback_public_key_pem, None);
+    }
+
+    #[test]
+    fn social_sso_with_unlisted_provider_gives_unknown_login_method() {
+        for provider in ["Apple", "Outreach", "Salesloft", "Atlassian", "GitLab"] {
+            let login_method = validate_token_with_login_method(serde_json::json!({
+                "login_method": "social_sso",
+                "provider": provider,
+            }));
+            assert_eq!(login_method, LoginMethod::Unknown, "provider {}", provider);
+        }
+    }
+
+    #[test]
+    fn social_sso_without_provider_gives_unknown_login_method() {
+        let login_method = validate_token_with_login_method(serde_json::json!({
+            "login_method": "social_sso",
+        }));
+        assert_eq!(login_method, LoginMethod::Unknown);
+    }
+
+    #[test]
+    fn saml_sso_with_unlisted_provider_gives_unknown_login_method() {
+        let login_method = validate_token_with_login_method(serde_json::json!({
+            "login_method": "saml_sso",
+            "provider": "SomeNewIdp",
+            "org_id": "org_123",
+        }));
+        assert_eq!(login_method, LoginMethod::Unknown);
+    }
+
+    #[test]
+    fn saml_sso_without_provider_gives_unknown_login_method() {
+        let login_method = validate_token_with_login_method(serde_json::json!({
+            "login_method": "saml_sso",
+            "org_id": "org_123",
+        }));
+        assert_eq!(login_method, LoginMethod::Unknown);
+    }
+
+    #[test]
+    fn saml_sso_without_org_id_gives_unknown_login_method() {
+        let login_method = validate_token_with_login_method(serde_json::json!({
+            "login_method": "saml_sso",
+            "provider": "Okta",
+        }));
+        assert_eq!(login_method, LoginMethod::Unknown);
+    }
+
+    #[test]
+    fn listed_sso_providers_give_the_same_login_method() {
+        let social_cases = [
+            ("Google", SocialLoginType::Google),
+            ("GitHub", SocialLoginType::Github),
+            ("Microsoft", SocialLoginType::Microsoft),
+            ("Slack", SocialLoginType::Slack),
+            ("Salesforce", SocialLoginType::Salesforce),
+            ("LinkedIn", SocialLoginType::Linkedin),
+            ("QuickBooks Online", SocialLoginType::Quickbooks),
+            ("Xero", SocialLoginType::Xero),
+        ];
+        for (provider, expected) in social_cases {
+            let login_method = validate_token_with_login_method(serde_json::json!({
+                "login_method": "social_sso",
+                "provider": provider,
+            }));
+            assert_eq!(login_method, LoginMethod::SocialSso(expected));
+        }
+
+        let saml_cases = [
+            ("Google", IdentityProvider::Google),
+            ("Rippling", IdentityProvider::Rippling),
+            ("OneLogin", IdentityProvider::OneLogin),
+            ("JumpCloud", IdentityProvider::JumpCloud),
+            ("Okta", IdentityProvider::Okta),
+            ("Azure", IdentityProvider::Azure),
+            ("Duo", IdentityProvider::Duo),
+            ("Generic", IdentityProvider::Generic),
+        ];
+        for (provider, expected) in saml_cases {
+            let login_method = validate_token_with_login_method(serde_json::json!({
+                "login_method": "saml_sso",
+                "provider": provider,
+                "org_id": "org_123",
+            }));
+            assert_eq!(
+                login_method,
+                LoginMethod::SamlSso(expected, "org_123".to_string())
+            );
+        }
+    }
+
+    /// Signs a token whose login_method claim is the given JSON value, validates it,
+    /// and returns the resulting login method.
+    fn validate_token_with_login_method(login_method: serde_json::Value) -> LoginMethod {
+        let rsa = Rsa::generate(2048).unwrap();
+        let public_key_pem = String::from_utf8(rsa.public_key_to_pem().unwrap()).unwrap();
+
+        let iat = now_secs();
+        let claims = serde_json::json!({
+            "iat": iat,
+            "exp": iat + 60 * 60,
+            "iss": ISSUER,
+            "user_id": "bf7b3bc0-739d-45a2-ba60-60655249a5b0",
+            "email": "test@example.com",
+            "login_method": login_method,
+        });
+
+        let encoding_key =
+            EncodingKey::from_rsa_pem(rsa.private_key_to_pem().unwrap().as_ref()).unwrap();
+        let jwt = encode(&Header::new(Algorithm::RS256), &claims, &encoding_key).unwrap();
+
+        let token_verification_metadata = AuthTokenVerificationMetadata::new(public_key_pem);
+        let token_service = get_token_service(&token_verification_metadata);
+        token_service
+            .validate_authorization_header(&format!("Bearer {}", jwt))
+            .unwrap()
+            .login_method
     }
 
     /// Returns a token signed by the primary key, a token signed by the fallback key,
